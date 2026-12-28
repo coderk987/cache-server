@@ -10,24 +10,31 @@
 #include <netinet/in.h>
 #include <netdb.h>
 #include <arpa/inet.h>
-#include <sys/wait.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <time.h>
 #include <fcntl.h>
 #include <string>
+#include <unordered_map>
 #include "UniqueFd.hpp"
 #include "Store.hpp"
+#include "Client.hpp"
 
 
 class Server{
     UniqueFd serverFd; //use to find server Fd
-    //Store& db;
-    //vector<Client> clientTable; later on
+    Store* db;
+    std::unordered_map<int, Client> clientTable;
     UniqueFd epollFd;
+    UniqueFd cleanupTimer;
     struct epoll_event serverEv;
     int connections;
 public:
-    Server(std::string port="4567", int connections=10){
+    Server(std::string port="4567", int connections=10, Store* db=nullptr){
+        this->db = db;
+
         struct addrinfo hints{}, *res, *p;
         hints.ai_socktype = SOCK_STREAM;
         hints.ai_family = AF_INET;
@@ -66,13 +73,29 @@ public:
         epoll_ctl(epollFd.get(), EPOLL_CTL_ADD, serverFd.get(), &serverEv);
 
         this->connections = connections;
+
+        //make timer
+        cleanupTimer.reset(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+        if(!cleanupTimer.valid()) throw "error setting up cleanup timer";
+        struct itimerspec its{};
+        its.it_interval.tv_sec = 0;
+        its.it_interval.tv_nsec = 100'000'000; //TODO REPLACE WITH CUSTOM HZ
+
+        its.it_value.tv_sec = 0;
+        its.it_value.tv_nsec = 100'000'000;
+
+        timerfd_settime(cleanupTimer.get(), 0, &its, nullptr);
+        struct epoll_event timerEv;
+        timerEv.data.fd = cleanupTimer.get();
+        timerEv.events = EPOLLIN;
+        epoll_ctl(epollFd.get(), EPOLL_CTL_ADD, cleanupTimer.get(), &timerEv);
     }
 
     void eventLoop(){
         struct epoll_event events[10];
         char buf[100];
         while(1){
-            int n = epoll_wait(epollFd.get(), events, connections, -1);
+            int n = epoll_wait(epollFd.get(), events, 10, -1);
             if(n==-1){
                 printf("Error In Waiting for Connections \n");
                 break;
@@ -81,23 +104,29 @@ public:
             for(int i=0;i<n;i++){
                 if(events[i].data.fd==serverFd.get() && (events[i].events & EPOLLIN)){ //connections ready to create
                     while(1){
-                        int client_fd = accept4(serverFd.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-                        if(client_fd==-1){
+                        int clientFd = accept4(serverFd.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                        if(clientFd==-1){
                             if(errno == EINTR) continue; //mid-connection 
                             break; //nothing to connect anymore
                         }
-
                         printf("Accepted a Client\n");
 
-                        int flags = fcntl(client_fd, F_GETFL, 0);
-                        if(flags==-1) throw "error setting up socket";
-                        if(fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) == -1) throw "error setting up socket";
+                        int one = 1;
+                        setsockopt(clientFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+                        setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
                         struct epoll_event client_ev;
                         client_ev.events = EPOLLIN;
-                        client_ev.data.fd = client_fd;
+                        client_ev.data.fd = clientFd;
 
-                        epoll_ctl(epollFd.get(), EPOLL_CTL_ADD, client_fd, &client_ev);
+                        epoll_ctl(epollFd.get(), EPOLL_CTL_ADD, clientFd, &client_ev);
+                        clientTable.try_emplace(clientFd, clientFd, db);
+                    }
+                }else if(events[i].data.fd == cleanupTimer.get() && (events[i].events & EPOLLIN)){ //timer fired
+                    uint64_t hits = 0;
+                    ssize_t status = read(cleanupTimer.get(), &hits, sizeof(hits));
+                    if(status==sizeof(hits)){
+                        db->expiryCleanup();
                     }
                 }else{
                     int cur_fd = events[i].data.fd;
@@ -106,17 +135,15 @@ public:
                         if(numbytes==-1) continue;
                         if(numbytes==0){
                             epoll_ctl(epollFd.get(), EPOLL_CTL_DEL, cur_fd, nullptr);
-                            close(cur_fd);
+                            clientTable.erase(cur_fd);
+                            continue;
                         }
                         buf[numbytes]='\0';
-
-                        //parse buffer and get response
-                        //send response
-                        const char *response = "+OK\r\n";
-                        send(cur_fd, response, strlen(response), MSG_NOSIGNAL); //simply replying with OK
+                        if(clientTable.count(cur_fd)>0)
+                            clientTable[cur_fd].decode(std::string(buf, static_cast<std::size_t>(numbytes)));
                     }else if(events[i].events & (EPOLLERR | EPOLLHUP)){ //connection closing
                         epoll_ctl(epollFd.get(), EPOLL_CTL_DEL, cur_fd, nullptr);
-                        close(cur_fd);
+                        clientTable.erase(cur_fd);
                     }
                 }
             }

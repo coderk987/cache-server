@@ -43,7 +43,7 @@ public:
 
         std::uint64_t leastRecent = time;
         std::string victimKey;
-        int victimIdx; 
+        int victimIdx=0; 
         if(sz<5){
             for(size_t i=0;i<sz;i++){
                 if(leastRecent > recency[keys[i]]){
@@ -95,8 +95,8 @@ class Store{
     Policy* policy;
 public:
     explicit Store(int max_entries=100, int eviction=LRU_EVICTION){
-        if(max_entries <= 0) throw "invalid size";
-        if(/*eviction<1 || eviction >3*/ eviction!=1) throw "invalid eviction option";
+        if(max_entries <= 0) throw std::string("invalid size");
+        if(/*eviction<1 || eviction >3*/ eviction!=1) throw std::string("invalid eviction option");
 
         this->max_entries = max_entries;
         if(eviction == LRU_EVICTION){
@@ -120,15 +120,19 @@ public:
     }
 
     std::string GET(const std::string& key){
-        if(db.count(key)==0) throw "invalid key";
+        if(db.count(key)==0) throw std::string("invalid key");
         policy->usage(key);
         return db[key];
     }
 
     void DEL(const std::string& key){
-        if(db.count(key)==0) throw "invalid key";
+        if(db.count(key)==0) throw std::string("invalid key");
         policy->remove(key);
         db.erase(key);
+    }
+
+    void expiryCleanup(){
+        
     }
 
     ~Store(){
