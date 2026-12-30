@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <string.h>
 #include <sys/types.h>
@@ -18,6 +19,9 @@
 #include <fcntl.h>
 #include <string>
 #include <unordered_map>
+#include <thread>
+#include <atomic>
+#include <sys/stat.h>
 #include "UniqueFd.hpp"
 #include "Store.hpp"
 #include "Client.hpp"
@@ -31,6 +35,20 @@ class Server{
     UniqueFd cleanupTimer;
     struct epoll_event serverEv;
     int connections;
+    std::thread bgThread;
+    std::atomic<bool> isAofDirty;
+    std::string aofBuf;
+    UniqueFd aofFile;
+    UniqueFd rdbFile;
+
+    void bgfsync(){
+        while(true){
+            if(isAofDirty.load()){
+                fdatasync(aofFile.get());
+            }
+            sleep(1);
+        }
+    }
 public:
     Server(std::string port="4567", int connections=10, Store* db=nullptr){
         this->db = db;
@@ -89,11 +107,25 @@ public:
         timerEv.data.fd = cleanupTimer.get();
         timerEv.events = EPOLLIN;
         epoll_ctl(epollFd.get(), EPOLL_CTL_ADD, cleanupTimer.get(), &timerEv);
+
+        
+        //Persistence setup:
+        aofBuf = "";
+        db->setAofBuffer(&aofBuf);
+        isAofDirty.store(false);
+        aofFile.reset(open("logs.aof", O_CREAT | O_RDWR | O_APPEND, 0644));
+        if(!aofFile.valid()) throw "error forming aof file";
+        rdbFile.reset(open("snapshot.rdb", O_CREAT | O_RDWR | O_APPEND, 0644));
+        if(!rdbFile.valid()) throw "error forming rdb file";
+        bgThread = std::thread(&Server::bgfsync, this);
     }
 
     void eventLoop(){
         struct epoll_event events[10];
         char buf[100];
+        struct stat st;
+        pid_t childpid = -1;
+        UniqueFd tmpAofFile;
         while(1){
             int n = epoll_wait(epollFd.get(), events, 10, -1);
             if(n==-1){
@@ -146,7 +178,49 @@ public:
                         clientTable.erase(cur_fd);
                     }
                 }
+                if(aofBuf.length()>0){
+                    ssize_t status = write(aofFile.get(), aofBuf.c_str(), aofBuf.length());
+                    if(status==-1) continue;
+                    if(childpid!=-1 && tmpAofFile.valid()){
+                        status = write(tmpAofFile.get(), aofBuf.c_str(), aofBuf.length());
+                        if(status==-1) continue;
+                    }
+                    isAofDirty.store(true);
+                    aofBuf.clear();
+                }
+
+                if(stat("logs.aof", &st)==0){
+                    if(st.st_size/1024 > 100 && childpid==-1){
+                        tmpAofFile.reset(open("tmplogs.aof",  O_CREAT | O_RDWR | O_APPEND, 0644));
+                        childpid = fork();
+                        if(childpid == 0){
+                            if(db->formSnapshot()) exit(0);
+                            else exit(1);
+                        }else if(childpid == -1){
+                            tmpAofFile.reset();
+                        }
+                    }
+                }
+                if(childpid>=0){
+                    int status = 0;
+                    if(waitpid(childpid, &status, WNOHANG)==childpid){
+                        childpid = -1;
+                        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                            ::fdatasync(tmpAofFile.get());
+                            ::rename("tmplogs.aof", "logs.aof");
+                            aofFile.reset(tmpAofFile.get());
+                            tmpAofFile.reset();
+                        } else {
+                            tmpAofFile.reset();
+                            ::unlink("tmplogs.aof");
+                        }
+                    }
+                }
             }
         }
+    }
+
+    ~Server(){
+        if(bgThread.joinable()) bgThread.join();
     }
 };

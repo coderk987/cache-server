@@ -76,14 +76,54 @@ public:
                 }
             }
         } else if (cmnd == "SET") {
-            if (args.size() != 3) {
-                response = "-ERR wrong number of arguments for 'SET'\r\n";
+            if (args.size() != 3 && args.size() != 5) {
+                response = "-ERR syntax error\r\n";
             } else {
                 try {
-                    store->SET(args[1], args[2]);
+                    int64_t ttlMs = -1;
+                    bool alreadyExpired = false;
+
+                    if (args.size() == 5) {
+                        std::string opt = args[3];
+                        for (char& c : opt) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+
+                        size_t pos = 0;
+                        int64_t rawVal = std::stoll(args[4], &pos);
+                        if (pos != args[4].size()) {
+                            throw std::string("ERR value is not an integer or out of range");
+                        }
+
+                        auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()
+                        ).count();
+
+                        if (opt == "EX") {
+                            ttlMs = rawVal * 1000;
+                            if (ttlMs <= 0) alreadyExpired = true;
+                        } else if (opt == "PX") {
+                            ttlMs = rawVal;
+                            if (ttlMs <= 0) alreadyExpired = true;
+                        } else if (opt == "EXAT") {
+                            ttlMs = (rawVal * 1000) - nowMs;
+                            if (ttlMs <= 0) alreadyExpired = true;
+                        } else if (opt == "PXAT") {
+                            ttlMs = rawVal - nowMs;
+                            if (ttlMs <= 0) alreadyExpired = true;
+                        } else {
+                            throw std::string("ERR syntax error");
+                        }
+                    }
+
+                    if (alreadyExpired) {
+                        store->DEL(args[1]);
+                    } else {
+                        store->SET(args[1], args[2], ttlMs);
+                    }
                     response = "+OK\r\n";
                 } catch (const std::string& errmsg) {
                     response = "-" + errmsg + "\r\n";
+                } catch (...) {
+                    response = "-ERR value is not an integer or out of range\r\n";
                 }
             }
         } else if (cmnd == "DEL") {

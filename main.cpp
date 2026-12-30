@@ -8,7 +8,6 @@ int main(){
     //Make Store
     Store db;
     //Make Server
-    
     Server server("4567", 10, &db);
     server.eventLoop();
     return 0;
