@@ -23,8 +23,11 @@ class Client{
     bool isError;
     bool isIncomplete;
     Store* store;
+    std::string outBuf;
+    size_t outOff = 0;
     //TODO: later a bitset of permissions CRUD
 public:
+    bool wantWrite;
     Client(int fd=-1, Store* _store=nullptr) : socketFd(fd) {
         store = _store;
         reset();
@@ -39,14 +42,36 @@ public:
         isError = false;
         isIncomplete = false;
     }
-    
+
+    bool hasPendingWrite() const {
+        return outOff < outBuf.size();
+    }
+
     int get(){
         return socketFd.get();
     }
 
+    bool flush() { // returns false only on fatal socket error
+        while (outOff < outBuf.size()) {
+            ssize_t n = ::send(socketFd.get(), outBuf.data() + outOff, outBuf.size() - outOff, MSG_NOSIGNAL);
+            if (n > 0) {
+                outOff += static_cast<std::size_t>(n);
+            }else if (n == -1 && errno == EINTR) {
+                continue;
+            } else if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                return true; // register EPOLLOUT in your event loop
+            } else {
+                return false; // close client
+            }
+        }
+        outBuf.clear();
+        outOff = 0;
+        return true;
+    }
+
     void respond() {
         auto sendReply = [this](const std::string& resp) {
-            ::send(socketFd.get(), resp.data(), resp.size(), MSG_NOSIGNAL);
+            outBuf.append(resp);
         };
 
         if (isError || isIncomplete) {
@@ -68,11 +93,11 @@ public:
             if (args.size() != 2) {
                 response = "-ERR wrong number of arguments for 'GET'\r\n";
             } else {
-                try {
-                    std::string value = store->GET(args[1]);
-                    response = "$" + std::to_string(value.size()) + "\r\n" + value + "\r\n";
-                } catch (const std::string& errmsg) {
-                    response = "-" + errmsg + "\r\n";
+                const std::optional<std::string> value = store->GET(args[1]);
+                if (!value) {
+                    response = "$-1\r\n";
+                } else {
+                    response = "$" + std::to_string(value->size()) + "\r\n" + *value + "\r\n";
                 }
             }
         } else if (cmnd == "SET") {
@@ -146,7 +171,7 @@ public:
         sendReply(response);
     }
 
-    void decode(std::string_view buf) {
+    bool decode(std::string_view buf) {
         // Safe non-negative integer parser => rejects empty, non-digits, and overflow
         auto parseNonNegInt = [](const std::string& s, std::size_t start, int maxVal, int& out) -> bool {
             if (start >= s.size()) return false;
@@ -172,7 +197,7 @@ public:
                     isError = true;
                     respond();
                     reset();
-                    return;
+                    break;
                 }
                 curIdx++;
                 curBuf.clear();
@@ -184,7 +209,7 @@ public:
                     // incomplete args count, keep collecting digits
                     curBuf.append(buf, curIdx, buf.size() - curIdx);
                     isIncomplete = true;
-                    return;
+                    break;
                 }
 
                 // finished args count line
@@ -196,7 +221,7 @@ public:
                     isError = true;
                     respond();
                     reset();
-                    return;
+                    break;
                 }
 
                 remainingArgs = count;
@@ -214,10 +239,10 @@ public:
                         isError = true;
                         respond();
                         reset();
-                        return;
+                        break;
                     }
                     isIncomplete = true;
-                    return;
+                    break;
                 }
 
                 // finished bulk length line
@@ -228,7 +253,7 @@ public:
                     isError = true;
                     respond();
                     reset();
-                    return;
+                    break;
                 }
 
                 int len = 0;
@@ -236,7 +261,7 @@ public:
                     isError = true;
                     respond();
                     reset();
-                    return;
+                    break;
                 }
 
                 remainingChars = len;
@@ -256,20 +281,20 @@ public:
 
                     if (remainingChars > 0) {
                         isIncomplete = true;
-                        return;
+                        break;
                     }
                 }
 
                 // Now verify the trailing "\r\n"
                 if (buf.size() - curIdx < 2) {
                     isIncomplete = true;
-                    return;
+                    break;
                 }
                 if (buf[curIdx] != '\r' || buf[curIdx + 1] != '\n') {
                     isError = true;
                     respond();
                     reset();
-                    return;
+                    break;
                 }
 
                 args.push_back(curBuf);
@@ -288,5 +313,7 @@ public:
                 }
             }
         }
+
+        return flush();
     }
 };

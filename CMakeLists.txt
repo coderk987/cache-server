@@ -32,6 +32,8 @@ enable_testing()
 
 add_executable(cache_tests
     tests/test_store.cpp
+    tests/test_policy.cpp
+    tests/test_snapshot.cpp
 )
 target_link_libraries(cache_tests PRIVATE cache_models Catch2::Catch2WithMain)
 

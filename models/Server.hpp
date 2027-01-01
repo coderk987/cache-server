@@ -113,7 +113,7 @@ public:
         aofBuf = "";
         db->setAofBuffer(&aofBuf);
         isAofDirty.store(false);
-        aofFile.reset(open("logs.aof", O_CREAT | O_RDWR | O_APPEND, 0644));
+        aofFile.reset(open("/tmp/logs.aof", O_CREAT | O_RDWR | O_APPEND, 0644));
         if(!aofFile.valid()) throw "error forming aof file";
         rdbFile.reset(open("snapshot.rdb", O_CREAT | O_RDWR | O_APPEND, 0644));
         if(!rdbFile.valid()) throw "error forming rdb file";
@@ -122,9 +122,9 @@ public:
 
     void eventLoop(){
         struct epoll_event events[10];
-        char buf[100];
-        struct stat st;
+        char buf[BUFSIZ];
         pid_t childpid = -1;
+        size_t aofBytes=0;
         UniqueFd tmpAofFile;
         while(1){
             int n = epoll_wait(epollFd.get(), events, 10, -1);
@@ -153,6 +153,7 @@ public:
 
                         epoll_ctl(epollFd.get(), EPOLL_CTL_ADD, clientFd, &client_ev);
                         clientTable.try_emplace(clientFd, clientFd, db);
+                        clientTable[clientFd].wantWrite=true;
                     }
                 }else if(events[i].data.fd == cleanupTimer.get() && (events[i].events & EPOLLIN)){ //timer fired
                     uint64_t hits = 0;
@@ -162,23 +163,54 @@ public:
                     }
                 }else{
                     int cur_fd = events[i].data.fd;
+                    auto it = clientTable.find(cur_fd);
+                    if (it == clientTable.end()) continue;
+                    Client& client = it->second;
                     if(events[i].events & EPOLLIN){ //data ready to read from a socket
-                        int numbytes = recv(cur_fd, &buf, 100-1, 0);
+                        int numbytes = recv(cur_fd, &buf, BUFSIZ-1, 0);
                         if(numbytes==-1) continue;
                         if(numbytes==0){
                             epoll_ctl(epollFd.get(), EPOLL_CTL_DEL, cur_fd, nullptr);
                             clientTable.erase(cur_fd);
                             continue;
                         }
-                        buf[numbytes]='\0';
-                        if(clientTable.count(cur_fd)>0)
-                            clientTable[cur_fd].decode(std::string(buf, static_cast<std::size_t>(numbytes)));
+                        bool x = client.decode(std::string_view(buf, static_cast<std::size_t>(numbytes)));
+                        if(x){
+                            bool needWrite = client.hasPendingWrite();
+                            if(needWrite!=client.wantWrite){
+                                epoll_event ev{};
+                                ev.data.fd = cur_fd;
+                                ev.events = EPOLLIN;
+                                if (needWrite) ev.events |= EPOLLOUT;
+                                epoll_ctl(epollFd.get(), EPOLL_CTL_MOD, cur_fd, &ev);
+                                client.wantWrite = needWrite;
+                            }
+                        }else{
+                            epoll_ctl(epollFd.get(), EPOLL_CTL_DEL, cur_fd, nullptr);
+                            clientTable.erase(cur_fd); //unique fd automatic raii;
+                            continue;
+                        }
+                    }else if (events[i].events & EPOLLOUT) {
+                        if (!client.flush()) {
+                            epoll_ctl(epollFd.get(), EPOLL_CTL_DEL, cur_fd, nullptr);
+                            clientTable.erase(it);
+                            continue;
+                        }
+
+                        if (!client.hasPendingWrite() && client.wantWrite) {
+                            epoll_event ev{};
+                            ev.data.fd = cur_fd;
+                            ev.events = EPOLLIN;
+                            epoll_ctl(epollFd.get(), EPOLL_CTL_MOD, cur_fd, &ev);
+                            client.wantWrite = false;
+                        }
                     }else if(events[i].events & (EPOLLERR | EPOLLHUP)){ //connection closing
                         epoll_ctl(epollFd.get(), EPOLL_CTL_DEL, cur_fd, nullptr);
                         clientTable.erase(cur_fd);
                     }
                 }
                 if(aofBuf.length()>0){
+                    aofBytes+=aofBuf.length();
                     ssize_t status = write(aofFile.get(), aofBuf.c_str(), aofBuf.length());
                     if(status==-1) continue;
                     if(childpid!=-1 && tmpAofFile.valid()){
@@ -189,16 +221,15 @@ public:
                     aofBuf.clear();
                 }
 
-                if(stat("logs.aof", &st)==0){
-                    if(st.st_size/1024 > 100 && childpid==-1){
-                        tmpAofFile.reset(open("tmplogs.aof",  O_CREAT | O_RDWR | O_APPEND, 0644));
-                        childpid = fork();
-                        if(childpid == 0){
-                            if(db->formSnapshot()) exit(0);
-                            else exit(1);
-                        }else if(childpid == -1){
-                            tmpAofFile.reset();
-                        }
+                if(aofBytes/8192 > 100 && childpid==-1){
+                    aofBytes=0;
+                    tmpAofFile.reset(open("/tmp/templogs.aof",  O_CREAT | O_RDWR | O_APPEND, 0644));
+                    childpid = fork();
+                    if(childpid == 0){
+                        if(db->formSnapshot()) exit(0);
+                        else exit(1);
+                    }else if(childpid == -1){
+                        tmpAofFile.reset();
                     }
                 }
                 if(childpid>=0){
@@ -212,7 +243,7 @@ public:
                             tmpAofFile.reset();
                         } else {
                             tmpAofFile.reset();
-                            ::unlink("tmplogs.aof");
+                            ::unlink("/tmp/templogs.aof");
                         }
                     }
                 }
